@@ -1,0 +1,246 @@
+// ════════════════════════════════════════════════
+//  Sector 7 — Backend Auth Server
+//  Handles: Discord OAuth, member verification,
+//           Supabase profile save/load
+// ════════════════════════════════════════════════
+
+require('dotenv').config();
+const express    = require('express');
+const session    = require('express-session');
+const fetch      = require('node-fetch');
+const cors       = require('cors');
+const { createClient } = require('@supabase/supabase-js');
+
+const app = express();
+app.use(express.json());
+
+// ── CORS ─────────────────────────────────────────
+// Allows your frontend (Netlify URL) to talk to this server
+app.use(cors({
+  origin: process.env.FRONTEND_URL,  // e.g. https://sector7.netlify.app
+  credentials: true
+}));
+
+// ── SESSION ───────────────────────────────────────
+// Keeps the user logged in between requests
+app.use(session({
+  secret: process.env.SESSION_SECRET,
+  resave: false,
+  saveUninitialized: false,
+  cookie: {
+    secure: process.env.NODE_ENV === 'production',
+    httpOnly: true,
+    maxAge: 7 * 24 * 60 * 60 * 1000   // 7 days
+  }
+}));
+
+// ── SUPABASE ──────────────────────────────────────
+const supabase = createClient(
+  process.env.SUPABASE_URL,
+  process.env.SUPABASE_SERVICE_KEY
+);
+
+// ── DISCORD CONSTANTS ─────────────────────────────
+const DISCORD_CLIENT_ID     = process.env.DISCORD_CLIENT_ID;
+const DISCORD_CLIENT_SECRET = process.env.DISCORD_CLIENT_SECRET;
+const DISCORD_REDIRECT_URI  = process.env.DISCORD_REDIRECT_URI;
+const SECTOR7_SERVER_ID     = process.env.SECTOR7_SERVER_ID;
+const PROJECT7_SERVER_ID    = process.env.PROJECT7_SERVER_ID;
+
+const DISCORD_API           = 'https://discord.com/api/v10';
+const DISCORD_AUTH_URL      = 'https://discord.com/oauth2/authorize';
+const DISCORD_TOKEN_URL     = 'https://discord.com/api/oauth2/token';
+
+// ════════════════════════════════════════════════
+//  ROUTES
+// ════════════════════════════════════════════════
+
+// ── Health check ─────────────────────────────────
+app.get('/', (req, res) => {
+  res.json({ status: 'Sector 7 backend running' });
+});
+
+// ── Step 1: Redirect user to Discord login ────────
+// Frontend calls this when user clicks "Login with Discord"
+app.get('/auth/discord', (req, res) => {
+  const params = new URLSearchParams({
+    client_id:     DISCORD_CLIENT_ID,
+    redirect_uri:  DISCORD_REDIRECT_URI,
+    response_type: 'code',
+    scope:         'identify guilds',   // identify = who they are, guilds = what servers they're in
+  });
+  res.redirect(`${DISCORD_AUTH_URL}?${params}`);
+});
+
+// ── Step 2: Discord sends user back here with a code
+app.get('/auth/callback', async (req, res) => {
+  const { code } = req.query;
+
+  if (!code) {
+    return res.redirect(`${process.env.FRONTEND_URL}?auth=error`);
+  }
+
+  try {
+    // Exchange the code for an access token
+    const tokenRes = await fetch(DISCORD_TOKEN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id:     DISCORD_CLIENT_ID,
+        client_secret: DISCORD_CLIENT_SECRET,
+        grant_type:    'authorization_code',
+        code,
+        redirect_uri:  DISCORD_REDIRECT_URI,
+      })
+    });
+
+    const tokenData = await tokenRes.json();
+
+    if (!tokenData.access_token) {
+      console.error('Token exchange failed:', tokenData);
+      return res.redirect(`${process.env.FRONTEND_URL}?auth=error`);
+    }
+
+    // Get the user's Discord profile
+    const userRes = await fetch(`${DISCORD_API}/users/@me`, {
+      headers: { Authorization: `Bearer ${tokenData.access_token}` }
+    });
+    const discordUser = await userRes.json();
+
+    // Get all servers the user is in
+    const guildsRes = await fetch(`${DISCORD_API}/users/@me/guilds`, {
+      headers: { Authorization: `Bearer ${tokenData.access_token}` }
+    });
+    const guilds = await guildsRes.json();
+
+    // Check if user is in BOTH Sector 7 AND Project 7 servers
+    const guildIds = Array.isArray(guilds) ? guilds.map(g => g.id) : [];
+    const inSector7  = guildIds.includes(process.env.SECTOR7_SERVER_ID);
+    const inProject7 = guildIds.includes(process.env.PROJECT7_SERVER_ID);
+    const isMember   = inSector7 && inProject7;
+
+    if (!isMember) {
+      // Tell the frontend which server they are missing from
+      const missing = !inSector7 && !inProject7 ? 'both'
+        : !inSector7 ? 'sector7'
+        : 'project7';
+      return res.redirect(`${process.env.FRONTEND_URL}?auth=rejected&missing=${missing}`);
+    }
+
+    // They are a member — save to session
+    req.session.user = {
+      id:            discordUser.id,
+      username:      discordUser.username,
+      discriminator: discordUser.discriminator,
+      avatar:        discordUser.avatar,
+    };
+
+    // Create or update their profile in Supabase
+    await supabase.from('members').upsert({
+      discord_id:  discordUser.id,
+      username:    discordUser.username,
+      avatar:      discordUser.avatar,
+      last_login:  new Date().toISOString(),
+    }, { onConflict: 'discord_id' });
+
+    // Redirect to dashboard as verified member
+    res.redirect(`${process.env.FRONTEND_URL}?auth=success`);
+
+  } catch (err) {
+    console.error('Auth error:', err);
+    res.redirect(`${process.env.FRONTEND_URL}?auth=error`);
+  }
+});
+
+// ── Step 3: Frontend checks if user is logged in ──
+app.get('/auth/me', (req, res) => {
+  if (!req.session.user) {
+    return res.status(401).json({ loggedIn: false });
+  }
+  res.json({ loggedIn: true, user: req.session.user });
+});
+
+// ── Logout ────────────────────────────────────────
+app.post('/auth/logout', (req, res) => {
+  req.session.destroy();
+  res.json({ success: true });
+});
+
+// ════════════════════════════════════════════════
+//  PROFILE ROUTES (save/load member dashboard data)
+// ════════════════════════════════════════════════
+
+// Middleware: require login for all /profile routes
+function requireAuth(req, res, next) {
+  if (!req.session.user) {
+    return res.status(401).json({ error: 'Not authenticated' });
+  }
+  next();
+}
+
+// ── Load profile ──────────────────────────────────
+app.get('/profile', requireAuth, async (req, res) => {
+  const { data, error } = await supabase
+    .from('members')
+    .select('*')
+    .eq('discord_id', req.session.user.id)
+    .single();
+
+  if (error) return res.status(500).json({ error: error.message });
+  res.json(data);
+});
+
+// ── Save dashboard data ───────────────────────────
+app.post('/profile/save', requireAuth, async (req, res) => {
+  const { dashboard_data } = req.body;
+
+  const { error } = await supabase
+    .from('members')
+    .update({
+      dashboard_data,
+      updated_at: new Date().toISOString()
+    })
+    .eq('discord_id', req.session.user.id);
+
+  if (error) return res.status(500).json({ error: error.message });
+  res.json({ success: true });
+});
+
+// ── Save monthly check-in ─────────────────────────
+app.post('/profile/checkin', requireAuth, async (req, res) => {
+  const { score, net_worth, notes } = req.body;
+
+  const { error } = await supabase
+    .from('checkins')
+    .insert({
+      discord_id: req.session.user.id,
+      score,
+      net_worth,
+      notes,
+      created_at: new Date().toISOString()
+    });
+
+  if (error) return res.status(500).json({ error: error.message });
+  res.json({ success: true });
+});
+
+// ── Load check-in history ─────────────────────────
+app.get('/profile/checkins', requireAuth, async (req, res) => {
+  const { data, error } = await supabase
+    .from('checkins')
+    .select('*')
+    .eq('discord_id', req.session.user.id)
+    .order('created_at', { ascending: false })
+    .limit(24);
+
+  if (error) return res.status(500).json({ error: error.message });
+  res.json(data);
+});
+
+// ════════════════════════════════════════════════
+//  START
+// ════════════════════════════════════════════════
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => {
+  console.log(`Sector 7 backend running on port ${PORT}`);
+});
