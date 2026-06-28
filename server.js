@@ -15,22 +15,26 @@ const app = express();
 app.use(express.json());
 
 // ── CORS ─────────────────────────────────────────
-// Allows your frontend (Netlify URL) to talk to this server
 app.use(cors({
-  origin: process.env.FRONTEND_URL,  // e.g. https://sector7.netlify.app
-  credentials: true
+  origin: [
+    process.env.FRONTEND_URL,
+    'https://sector7calc.netlify.app'
+  ],
+  credentials: true,
+  methods: ['GET', 'POST', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization']
 }));
 
 // ── SESSION ───────────────────────────────────────
-// Keeps the user logged in between requests
 app.use(session({
   secret: process.env.SESSION_SECRET,
   resave: false,
   saveUninitialized: false,
   cookie: {
-    secure: process.env.NODE_ENV === 'production',
+    secure: true,
     httpOnly: true,
-    maxAge: 7 * 24 * 60 * 60 * 1000   // 7 days
+    sameSite: 'none',        // Required for cross-domain cookies
+    maxAge: 7 * 24 * 60 * 60 * 1000
   }
 }));
 
@@ -120,7 +124,6 @@ app.get('/auth/callback', async (req, res) => {
     const isMember   = inSector7 && inProject7;
 
     if (!isMember) {
-      // Tell the frontend which server they are missing from
       const missing = !inSector7 && !inProject7 ? 'both'
         : !inSector7 ? 'sector7'
         : 'project7';
@@ -143,8 +146,14 @@ app.get('/auth/callback', async (req, res) => {
       last_login:  new Date().toISOString(),
     }, { onConflict: 'discord_id' });
 
-    // Redirect to dashboard as verified member
-    res.redirect(`${process.env.FRONTEND_URL}?auth=success`);
+    // Pass user data directly in URL so frontend doesn't need a cookie check
+    const userParam = encodeURIComponent(JSON.stringify({
+      id:       discordUser.id,
+      username: discordUser.username,
+      avatar:   discordUser.avatar,
+    }));
+
+    res.redirect(`${process.env.FRONTEND_URL}?auth=success&user=${userParam}`);
 
   } catch (err) {
     console.error('Auth error:', err);
