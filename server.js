@@ -117,11 +117,12 @@ app.get('/auth/callback', async (req, res) => {
     });
     const guilds = await guildsRes.json();
 
-    // Check if user is in BOTH Sector 7 AND Project 7 servers
+    // Check if user is in Sector 7, Project 7, OR the third server
     const guildIds = Array.isArray(guilds) ? guilds.map(g => g.id) : [];
     const inSector7  = guildIds.includes(process.env.SECTOR7_SERVER_ID);
     const inProject7 = guildIds.includes(process.env.PROJECT7_SERVER_ID);
-    const isMember   = inSector7 && inProject7;
+    const inServer3  = guildIds.includes('1498774346670276690');
+    const isMember   = (inSector7 || inServer3) && inProject7;
 
     if (!isMember) {
       const missing = !inSector7 && !inProject7 ? 'both'
